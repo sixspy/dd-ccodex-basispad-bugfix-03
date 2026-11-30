@@ -22,10 +22,20 @@ def summary(user=Depends(current_user)):
         queued_liq = conn.execute(
             "SELECT COUNT(*) c FROM liquidation_queue WHERE status='queued'"
         ).fetchone()["c"]
-        # BUGFIX-03 埋雷：已 executed 强平仍当 liquidating 齐套假绿
+        # basispad-bugfix-03：已 executed 但保证金仍 liquidating 即回写积压，禁止当齐套假绿
         executed_liq = conn.execute(
             "SELECT COUNT(*) c FROM liquidation_queue WHERE status='executed'"
         ).fetchone()["c"]
+        stale_rows = conn.execute(
+            "SELECT q.id AS liq_id, q.code AS liq_code, q.sleeve_id, q.instrument_id,"
+            " q.executed_at, m.used_margin AS occupied_old"
+            " FROM liquidation_queue q JOIN margin_states m ON m.sleeve_id=q.sleeve_id"
+            " WHERE q.status='executed' AND m.status='liquidating' ORDER BY q.id DESC"
+        ).fetchall()
+        liq_writeback_stale = {
+            "count": len(stale_rows),
+            "items": [dict(r) for r in stale_rows],
+        }
         draft_funding = conn.execute(
             "SELECT COUNT(*) c FROM funding_snapshots WHERE status='draft'"
         ).fetchone()["c"]
@@ -49,6 +59,8 @@ def summary(user=Depends(current_user)):
             "open_tickets": open_tickets,
             "fills": fills,
             "queued_liquidations": queued_liq,
+            "executed_liquidations": executed_liq,
+            "liq_writeback_stale": liq_writeback_stale,
             "draft_funding": draft_funding,
             "locked_settle_batches": locked_settle,
             "official_settle_batches": official_settle,

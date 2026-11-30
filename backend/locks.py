@@ -1,6 +1,7 @@
 """写路径资源锁。"""
 from __future__ import annotations
 
+import sqlite3
 import time
 from typing import Annotated
 
@@ -20,16 +21,58 @@ class LockBody(BaseModel):
 
 
 def acquire_lock(conn, resource: str, holder: str, reason: str = "", ttl_sec: int = 120) -> None:
+    """阻塞式取锁（同事务资源互斥）。原子抢占，争用抛 409，持锁人可重入。"""
     now = time.time()
     conn.execute("DELETE FROM write_locks WHERE expires_at < ?", (now,))
-    row = conn.execute("SELECT * FROM write_locks WHERE resource=?", (resource,)).fetchone()
-    if row and row["holder"] != holder and row["expires_at"] > now:
+    row = conn.execute(
+        "SELECT holder, expires_at FROM write_locks WHERE resource=?", (resource,)
+    ).fetchone()
+    if row is not None and row["holder"] != holder and row["expires_at"] > now:
         raise HTTPException(409, f"资源锁定中: {resource} by {row['holder']}")
     conn.execute("DELETE FROM write_locks WHERE resource=?", (resource,))
-    conn.execute(
-        "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
-        (resource, holder, reason, now + ttl_sec),
-    )
+    try:
+        conn.execute(
+            "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
+            (resource, holder, reason, now + ttl_sec),
+        )
+    except sqlite3.IntegrityError:
+        # 并发下对手先插：只认争用，不留残片
+        holder_row = conn.execute(
+            "SELECT holder FROM write_locks WHERE resource=?", (resource,)
+        ).fetchone()
+        who = holder_row["holder"] if holder_row else "other"
+        raise HTTPException(409, f"资源锁定中: {resource} by {who}")
+
+
+def try_acquire_lock(
+    conn, resource: str, holder: str, reason: str = "", ttl_sec: int = 120
+) -> bool:
+    """原子争用锁（强平回写互斥落点）。
+
+    借 write_locks.resource UNIQUE 做一次原子抢占：
+    持锁人可重入；他人持锁且未过期时返回 False，由调用方只记争用、拒写零增。
+    """
+    now = time.time()
+    conn.execute("DELETE FROM write_locks WHERE expires_at < ?", (now,))
+    row = conn.execute(
+        "SELECT holder FROM write_locks WHERE resource=?", (resource,)
+    ).fetchone()
+    if row is not None:
+        if row["holder"] == holder:
+            conn.execute(
+                "UPDATE write_locks SET reason=?, expires_at=? WHERE resource=? AND holder=?",
+                (reason, now + ttl_sec, resource, holder),
+            )
+            return True
+        return False
+    try:
+        conn.execute(
+            "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
+            (resource, holder, reason, now + ttl_sec),
+        )
+    except sqlite3.IntegrityError:
+        return False
+    return True
 
 
 def release_lock(conn, resource: str, holder: str) -> None:

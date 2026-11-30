@@ -60,11 +60,19 @@ def _refresh_margin(conn, sleeve_id: int, leverage: float = 1.0) -> None:
         status = "warn"
     if avail < 0:
         status = "call"
+    # basispad-bugfix-03：强平回写态专属，普通撮合不得覆盖 liquidating/liquidated
+    guard = conn.execute(
+        "SELECT status FROM margin_states WHERE sleeve_id=?", (sleeve_id,)
+    ).fetchone()
+    if guard and guard["status"] in ("liquidating", "liquidated"):
+        raise HTTPException(409, "策略簿处于强平流程，普通撮合拒写")
     conn.execute(
         "INSERT INTO margin_states(sleeve_id,equity,used_margin,available,status,liq_price_hint,updated_at)"
         " VALUES(?,?,?,?,?,?,?) ON CONFLICT(sleeve_id) DO UPDATE SET"
         " equity=excluded.equity, used_margin=excluded.used_margin, available=excluded.available,"
-        " status=excluded.status, updated_at=excluded.updated_at",
+        " status=CASE WHEN margin_states.status IN ('liquidating','liquidated')"
+        " THEN margin_states.status ELSE excluded.status END,"
+        " updated_at=excluded.updated_at",
         (sleeve_id, equity, used, avail, status, None, time.time()),
     )
 
@@ -84,6 +92,12 @@ def match_ticket(body: MatchBody, user=Depends(require_roles("admin", "trader"))
             sleeve = conn.execute("SELECT * FROM sleeves WHERE id=?", (ticket["sleeve_id"],)).fetchone()
             if sleeve["status"] != "active":
                 raise HTTPException(409, "策略簿已冻结")
+            # basispad-bugfix-03：强平流程中的簿拒绝普通撮合，避免与强平回写互斥撞车
+            ms = conn.execute(
+                "SELECT status FROM margin_states WHERE sleeve_id=?", (ticket["sleeve_id"],)
+            ).fetchone()
+            if ms and ms["status"] in ("liquidating", "liquidated"):
+                raise HTTPException(409, "策略簿处于强平流程，普通撮合拒写")
             # 结算封批锁定期间禁止撮合
             locked = conn.execute(
                 "SELECT 1 FROM settle_batches WHERE status='locked' AND official=0"
@@ -178,4 +192,5 @@ def list_fills(sleeve_id: int | None = None, user=Depends(current_user)):
         args.append(sleeve_id)
     sql += " ORDER BY id DESC LIMIT 200"
     with connect() as conn:
-        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+        rows = conn.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]

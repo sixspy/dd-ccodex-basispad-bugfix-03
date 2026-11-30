@@ -14,6 +14,22 @@ from policies import assert_writable_role
 router = APIRouter(prefix="/api/sleeves", tags=["sleeves"])
 
 
+def _writeback_stale(conn, sleeve_id: int | None = None) -> list[dict]:
+    """已 executed 但保证金仍停在 liquidating 的强平单（回写漏埋雷暴露口径）。"""
+    sql = (
+        "SELECT q.id AS liq_id, q.code AS liq_code, q.sleeve_id, q.instrument_id,"
+        " q.executed_at, m.status AS margin_status, m.used_margin AS occupied_old"
+        " FROM liquidation_queue q JOIN margin_states m ON m.sleeve_id=q.sleeve_id"
+        " WHERE q.status='executed' AND m.status='liquidating'"
+    )
+    args: list = []
+    if sleeve_id is not None:
+        sql += " AND q.sleeve_id=?"
+        args.append(sleeve_id)
+    sql += " ORDER BY q.id DESC"
+    return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+
 class SleeveBody(BaseModel):
     code: str
     title: str
@@ -40,7 +56,14 @@ def list_sleeves(status: str | None = None, user=Depends(current_user)):
         args.append(status)
     sql += " ORDER BY id"
     with connect() as conn:
-        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+        rows = [dict(r) for r in conn.execute(sql, args).fetchall()]
+        stale = _writeback_stale(conn)
+        counts: dict[int, int] = {}
+        for item in stale:
+            counts[item["sleeve_id"]] = counts.get(item["sleeve_id"], 0) + 1
+        for row in rows:
+            row["liq_writeback_stale_count"] = counts.get(row["id"], 0)
+        return rows
 
 
 @router.get("/{sid}")
@@ -56,7 +79,13 @@ def get_sleeve(sid: int, user=Depends(current_user)):
         margin = row_to_dict(
             conn.execute("SELECT * FROM margin_states WHERE sleeve_id=?", (sid,)).fetchone()
         )
-        return {**dict(row), "positions": positions, "margin": margin}
+        stale = _writeback_stale(conn, sid)
+        return {
+            **dict(row),
+            "positions": positions,
+            "margin": margin,
+            "liq_writeback_stale": {"count": len(stale), "items": stale},
+        }
 
 
 @router.post("")

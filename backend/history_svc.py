@@ -30,8 +30,18 @@ def timeline(user=Depends(current_user)):
         ).fetchall():
             events.append(dict(r))
         for r in conn.execute(
-            "SELECT id, code, status, created_at, 'liq' AS kind FROM liquidation_queue ORDER BY id DESC LIMIT 20"
+            "SELECT q.id, q.code, q.status, q.created_at, 'liq' AS kind,"
+            " m.status AS margin_status FROM liquidation_queue q"
+            " LEFT JOIN margin_states m ON m.sleeve_id=q.sleeve_id"
+            " ORDER BY q.id DESC LIMIT 20"
         ).fetchall():
-            events.append(dict(r))
+            d = dict(r)
+            if d["status"] == "executed" and d.get("margin_status") == "liquidating":
+                d["writeback_state"] = "stale"  # 回写漏：已执行但保证金未回写
+            elif d["status"] == "executed":
+                d["writeback_state"] = "written"
+            else:
+                d["writeback_state"] = "pending"
+            events.append(d)
         events.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
         return events[:80]

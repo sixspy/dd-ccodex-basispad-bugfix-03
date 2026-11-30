@@ -5,6 +5,11 @@ window.MarginView = {
     return { form: { sleeve_id: "", instrument_id: "1", qty: "" }, err: "" };
   },
   methods: {
+    tagClass(status) {
+      if (status === "ok") return "ok";
+      if (status === "warn" || status === "call") return "warn";
+      return "bad"; // liquidating / liquidated 走醒目态
+    },
     async recompute(id) {
       try { await BasisAPI.recomputeMargin(id); this.$emit("refresh"); }
       catch (e) { this.err = e.message; }
@@ -21,6 +26,7 @@ window.MarginView = {
       } catch (e) { this.err = e.message; }
     },
     async execute(id) {
+      this.err = "";
       try { await BasisAPI.executeLiq(id); this.$emit("refresh"); }
       catch (e) { this.err = e.message; }
     }
@@ -35,11 +41,12 @@ window.MarginView = {
           <tr v-for="r in states" :key="r.sleeve_id">
             <td>{{ r.sleeve_id }}</td><td>{{ r.equity }}</td><td>{{ r.used_margin }}</td>
             <td>{{ r.available }}</td>
-            <td><span class="tag" :class="r.status==='ok'?'ok':(r.status==='warn'?'warn':'bad')">{{ r.status }}</span></td>
+            <td><span class="tag" :class="tagClass(r.status)">{{ r.status }}</span></td>
             <td><button class="btn secondary" @click="recompute(r.sleeve_id)">重算</button></td>
           </tr>
         </tbody>
       </table>
+      <p class="meta">强平执行后保证金状态须同事务回写：全平落 liquidated，残仓落 call；停在 liquidating 即回写漏。</p>
     </div>
     <div class="panel">
       <h3>入队强平</h3>
@@ -56,15 +63,22 @@ window.MarginView = {
     <div class="panel">
       <h3>强平队列</h3>
       <table>
-        <thead><tr><th>编码</th><th>簿</th><th>标的</th><th>数量</th><th>触发标记</th><th>状态</th><th></th></tr></thead>
+        <thead><tr><th>编码</th><th>簿</th><th>标的</th><th>数量</th><th>触发标记</th><th>状态</th><th>回写</th><th></th></tr></thead>
         <tbody>
           <tr v-for="r in liqs" :key="r.id">
             <td>{{ r.code }}</td><td>{{ r.sleeve_id }}</td><td>{{ r.instrument_id }}</td>
-            <td>{{ r.qty }}</td><td>{{ r.trigger_mark }}</td><td>{{ r.status }}</td>
+            <td>{{ r.qty }}</td><td>{{ r.trigger_mark }}</td>
+            <td><span class="tag" :class="r.status==='executed'?'ok':'warn'">{{ r.status }}</span></td>
+            <td>
+              <span v-if="r.status==='executed'" class="tag ok">已回写</span>
+              <span v-else-if="r.status==='queued'" class="tag">待执行</span>
+              <span v-else class="tag bad">{{ r.status }}</span>
+            </td>
             <td><button class="btn" v-if="r.status==='queued'" @click="execute(r.id)">执行强平</button></td>
           </tr>
         </tbody>
       </table>
+      <p class="meta">回写失败不显示已清：执行接口在保证金回写缺失时整笔回滚，强平单保持 queued。</p>
     </div>
   </div>`
 };

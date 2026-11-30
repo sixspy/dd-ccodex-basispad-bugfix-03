@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 本地运行库（容器/本地起服务生成）
+data/*.db
+
+# pytest
+.pytest_cache/
